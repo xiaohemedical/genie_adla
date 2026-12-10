@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 import sklearn
 import torch
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedKFold, train_test_split
 
 from . import __version__
 from .config import Config, load_config, save_config
@@ -119,27 +119,29 @@ def _threshold_results(
     config: Config,
     validation_y: np.ndarray,
     validation_scores: np.ndarray,
-    test_data: DatasetSplit,
-    test_scores: np.ndarray,
+    test_data: DatasetSplit | None,
+    test_scores: np.ndarray | None,
     *,
     validation_source_name: str,
-) -> tuple[str, dict[str, float], dict[str, dict[str, float | int]]]:
+) -> tuple[str, dict[str, float], dict[str, dict[str, float | int]] | None]:
     if config.evaluation.threshold_source == "validation":
         source_name = validation_source_name
         reference_y = validation_y
         reference_scores = validation_scores
-    else:
+    elif test_data is not None and test_scores is not None:
         source_name = "test"
         reference_y = test_data.y
         reference_scores = test_scores
+    else:
+        raise ValueError("evaluation.threshold_source='test' requires test predictions")
     thresholds = select_specificity_thresholds(
         reference_y,
         reference_scores,
         config.evaluation.target_specificities,
     )
-    threshold_metrics = evaluate_at_thresholds(
-        test_data.y, test_scores, thresholds
-    )
+    threshold_metrics = None
+    if test_data is not None and test_scores is not None:
+        threshold_metrics = evaluate_at_thresholds(test_data.y, test_scores, thresholds)
     return source_name, thresholds, threshold_metrics
 
 
@@ -149,6 +151,7 @@ def _run_single_split(config: Config, device: torch.device) -> Path:
         config.preprocessing, random_state=config.seed
     ).fit(raw_data.train.x)
     data = transform_data(raw_data, preprocessor)
+    assert data.test is not None
     bins = compute_quantile_bins(data.train.x, config.preprocessing.n_bins)
     model = _make_model(config, bins)
 
@@ -233,6 +236,8 @@ def _run_single_split(config: Config, device: torch.device) -> Path:
 
 
 def _run_cross_validation(config: Config, device: torch.device) -> Path:
+    if config.data.test_path is None and config.evaluation.threshold_source == "test":
+        raise ValueError("evaluation.threshold_source='test' requires data.test_path")
     full_data = load_full_data(config.data)
     n_splits = config.cross_validation.n_splits
     class_counts = np.bincount(full_data.train.y, minlength=2)
@@ -258,18 +263,32 @@ def _run_cross_validation(config: Config, device: torch.device) -> Path:
     run_directory = _create_run_directory(config.output.directory)
     save_config(config, run_directory / "config.yaml")
 
-    for fold_index, (train_indices, validation_indices) in enumerate(
+    for fold_index, (outer_train_indices, oof_indices) in enumerate(
         splitter.split(full_data.train.x, full_data.train.y), start=1
     ):
         print(f"\n===== fold {fold_index}/{n_splits} =====")
         fold_seed = config.seed + fold_index - 1
         set_random_seed(fold_seed)
+        inner_train_indices, inner_validation_indices = train_test_split(
+            outer_train_indices,
+            test_size=config.data.validation_fraction,
+            random_state=config.data.split_seed,
+            stratify=full_data.train.y[outer_train_indices],
+        )
         fold_raw = DataBundle(
-            train=select_rows(full_data.train, train_indices),
-            validation=select_rows(full_data.train, validation_indices),
+            train=select_rows(full_data.train, inner_train_indices),
+            validation=select_rows(full_data.train, inner_validation_indices),
             test=full_data.test,
             feature_names=full_data.feature_names,
         )
+        if (
+            np.unique(fold_raw.train.y).size != 2
+            or np.unique(fold_raw.validation.y).size != 2
+        ):
+            raise ValueError(
+                f"Fold {fold_index} requires both classes in the inner training and "
+                "validation sets; adjust data.validation_fraction or the number of folds"
+            )
         preprocessor = NumericalPreprocessor(
             config.preprocessing, random_state=fold_seed
         ).fit(fold_raw.train.x)
@@ -286,33 +305,32 @@ def _run_cross_validation(config: Config, device: torch.device) -> Path:
             device=device,
             seed=fold_seed,
         )
-        validation_scores = positive_class_scores(
+
+        fold_oof = select_rows(full_data.train, oof_indices)
+        fold_oof_scores = positive_class_scores(
             predict_logits(
                 model,
-                fold_data.validation.x,
+                preprocessor.transform(fold_oof.x),
                 device=device,
                 batch_size=config.training.eval_batch_size,
             )
         )
-        test_scores = positive_class_scores(
-            predict_logits(
+        oof_scores[oof_indices] = fold_oof_scores
+        oof_folds[oof_indices] = fold_index
+        if fold_data.test is not None:
+            test_logits = predict_logits(
                 model,
                 fold_data.test.x,
                 device=device,
                 batch_size=config.training.eval_batch_size,
             )
-        )
-        oof_scores[validation_indices] = validation_scores
-        oof_folds[validation_indices] = fold_index
-        fold_test_scores.append(test_scores)
+            fold_test_scores.append(positive_class_scores(test_logits))
 
         fold_directory = run_directory / f"fold_{fold_index:02d}"
         fold_directory.mkdir()
         preprocessor.save(fold_directory / "preprocessor.joblib")
         _save_model(model, config, fold_directory / "model.pt")
-        fold_frame = _prediction_frame(
-            fold_data.validation, validation_scores
-        )
+        fold_frame = _prediction_frame(fold_oof, fold_oof_scores)
         fold_frame.insert(1, "fold", fold_index)
         fold_frame.to_csv(
             fold_directory / "validation_predictions.csv", index=False
@@ -332,7 +350,9 @@ def _run_cross_validation(config: Config, device: torch.device) -> Path:
 
     if np.isnan(oof_scores).any() or np.any(oof_folds < 1):
         raise RuntimeError("Cross-validation did not produce exactly one OOF prediction per sample")
-    mean_test_scores = np.mean(np.stack(fold_test_scores, axis=0), axis=0)
+    mean_test_scores = None
+    if full_data.test is not None:
+        mean_test_scores = np.mean(np.stack(fold_test_scores, axis=0), axis=0)
     threshold_source, thresholds, threshold_metrics = _threshold_results(
         config,
         full_data.train.y,
@@ -342,14 +362,11 @@ def _run_cross_validation(config: Config, device: torch.device) -> Path:
         validation_source_name="out_of_fold",
     )
     oof_auc = compute_auc(full_data.train.y, oof_scores)
-    test_auc = compute_auc(full_data.test.y, mean_test_scores)
     metrics: dict[str, Any] = {
         "mode": "cross_validation",
         "n_splits": n_splits,
         "oof_auc": oof_auc,
-        "test_auc": test_auc,
         "threshold_source": threshold_source,
-        "threshold_metrics": threshold_metrics,
         "folds": fold_summaries,
     }
     metadata = _environment_metadata(config, full_data.feature_names, device)
@@ -365,24 +382,23 @@ def _run_cross_validation(config: Config, device: torch.device) -> Path:
     oof_frame = _prediction_frame(full_data.train, oof_scores)
     oof_frame.insert(1, "fold", oof_folds)
     oof_frame.to_csv(run_directory / "oof_predictions.csv", index=False)
-    _prediction_frame(full_data.test, mean_test_scores).to_csv(
-        run_directory / "test_predictions.csv", index=False
-    )
+    summary = {
+        "run_directory": str(run_directory),
+        "mode": "cross_validation",
+        "n_splits": n_splits,
+        "oof_auc": oof_auc,
+        "threshold_source": threshold_source,
+    }
+    if full_data.test is not None and mean_test_scores is not None:
+        test_auc = compute_auc(full_data.test.y, mean_test_scores)
+        metrics.update(test_auc=test_auc, threshold_metrics=threshold_metrics)
+        summary["test_auc"] = test_auc
+        _prediction_frame(full_data.test, mean_test_scores).to_csv(
+            run_directory / "test_predictions.csv", index=False
+        )
     _write_json(metrics, run_directory / "metrics.json")
     _write_json(metadata, run_directory / "metadata.json")
-    print(
-        json.dumps(
-            {
-                "run_directory": str(run_directory),
-                "mode": "cross_validation",
-                "n_splits": n_splits,
-                "oof_auc": oof_auc,
-                "test_auc": test_auc,
-                "threshold_source": threshold_source,
-            },
-            indent=2,
-        )
-    )
+    print(json.dumps(summary, indent=2))
     return run_directory
 
 

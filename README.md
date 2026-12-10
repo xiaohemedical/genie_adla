@@ -95,21 +95,17 @@ cross_validation:
   split_seed: 42
 ```
 
-In cross-validation mode, each fold fits its own preprocessor, numerical bins,
-and model using only that fold's training partition. Each training sample
-receives one OOF probability, while test probabilities are averaged across all
-fold models:
+For each outer fold, split the remaining folds into inner training and validation
+sets with stratification. `data.validation_fraction` controls the inner validation
+fraction (20% by default), and `data.split_seed` controls this split. Fit the
+preprocessor, numerical bins, and model on the inner training set. Use inner
+validation for learning-rate scheduling, early stopping, and checkpoint
+selection. Keep any hyperparameter tuning within the inner training and
+validation sets.
 
-```text
-fold training partitions
-  → fold-specific preprocessing, bin estimation, and model fitting
-  → fold validation predictions
-  → merged OOF predictions over the complete training cohort
-
-fold test predictions
-  → mean probability across fold models
-  → final test prediction
-```
+Use each outer held-out fold for OOF prediction after fixing the checkpoint.
+Merge the predictions from all folds into one OOF set with one probability per
+training sample.
 
 ## Threshold-based evaluation
 
@@ -120,7 +116,7 @@ to estimate the corresponding decision thresholds:
 | Run mode | `validation` | `test` |
 | --- | --- | --- |
 | Single split | Validation-set scores | Test-set scores |
-| Cross-validation | OOF scores from the complete training cohort | Test-set scores |
+| Cross-validation | Merged OOF scores from all outer folds | Test-set scores |
 
 The selected thresholds are applied to the test predictions to report
 sensitivity and the achieved specificity. Using `threshold_source: test` is a
@@ -162,6 +158,8 @@ outputs/run_<timestamp>/
 └── fold_05/
     └── ...
 ```
+
+Each fold's `validation_predictions.csv` contains its outer held-out predictions.
 
 The saved metadata records the feature order, software versions, execution
 mode, device, and threshold source. Each `model.pt` must be used with its paired

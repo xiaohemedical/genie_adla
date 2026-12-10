@@ -74,7 +74,7 @@ def transform_data(
     return DataBundle(
         train=transform_split(data.train),
         validation=transform_split(data.validation),
-        test=transform_split(data.test),
+        test=transform_split(data.test) if data.test is not None else None,
         feature_names=list(data.feature_names),
     )
 

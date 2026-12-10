@@ -12,7 +12,7 @@ import yaml
 @dataclass(frozen=True)
 class DataConfig:
     train_path: str
-    test_path: str
+    test_path: str | None = None
     label_column: str = "label"
     index_column: str = "sample_id"
     validation_fraction: float = 0.2

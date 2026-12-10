@@ -23,14 +23,14 @@ class DatasetSplit:
 class DataBundle:
     train: DatasetSplit
     validation: DatasetSplit
-    test: DatasetSplit
+    test: DatasetSplit | None
     feature_names: list[str]
 
 
 @dataclass(frozen=True)
 class FullData:
     train: DatasetSplit
-    test: DatasetSplit
+    test: DatasetSplit | None
     feature_names: list[str]
 
 
@@ -92,10 +92,14 @@ def _load_table(path: str | Path, label_column: str, index_column: str) -> _Load
 
 
 def load_full_data(config: DataConfig) -> FullData:
-    """Load and validate complete train and test tables without splitting."""
+    """Load the complete training table and an optional test table."""
     train_table = _load_table(
         config.train_path, config.label_column, config.index_column
     )
+    train = DatasetSplit(train_table.x, train_table.y, train_table.sample_ids)
+    if config.test_path is None:
+        return FullData(train=train, test=None, feature_names=train_table.feature_names)
+
     test_table = _load_table(config.test_path, config.label_column, config.index_column)
 
     if train_table.feature_names != test_table.feature_names:
@@ -110,9 +114,7 @@ def load_full_data(config: DataConfig) -> FullData:
         raise ValueError(f"Train/test feature columns do not match: {detail}")
 
     return FullData(
-        train=DatasetSplit(
-            train_table.x, train_table.y, train_table.sample_ids
-        ),
+        train=train,
         test=DatasetSplit(test_table.x, test_table.y, test_table.sample_ids),
         feature_names=train_table.feature_names,
     )
@@ -129,6 +131,8 @@ def select_rows(data: DatasetSplit, indices: np.ndarray) -> DatasetSplit:
 
 def load_data(config: DataConfig) -> DataBundle:
     """Load CSV files and split the training table once with stratification."""
+    if config.test_path is None:
+        raise ValueError("Single-split mode requires data.test_path")
     full_data = load_full_data(config)
 
     indices = np.arange(len(full_data.train.y))
